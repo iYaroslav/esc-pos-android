@@ -1,0 +1,48 @@
+name: close-on-push
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only log, do not change issues"
+        type: boolean
+        default: true
+permissions:
+  issues: write
+  contents: read
+jobs:
+  close:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close issues referenced in pushed commits
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          DRY: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -u
+          short=${AFTER:0:7}
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            msgs=$(gh api "repos/$REPO/commits?sha=$AFTER&per_page=20" --jq '.[].commit.message')
+          elif [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            msgs=$(gh api "repos/$REPO/commits/$AFTER" --jq '.commit.message')
+          else
+            msgs=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --paginate --jq '.commits[].commit.message' || gh api "repos/$REPO/commits/$AFTER" --jq '.commit.message')
+          fi
+          nums=$(printf '%s\n' "$msgs" | grep -oE '#[0-9]+' | tr -d '#' | sort -un)
+          for n in $nums; do
+            st=$(gh issue view "$n" -R "$REPO" --json state,labels --jq '[.state, (.labels|map(.name)|join(","))]|join(" ")' 2>/dev/null) || continue
+            case "$st" in OPEN*) ;; *) continue ;; esac
+            case "$st" in *status:local*|*status:in-progress*) ;; *) echo "#$n: no status label, skip"; continue ;; esac
+            # Gate (gitflow): an issue with unchecked checklist items stays open (struck «- [ ] ~~x~~» items don't count).
+            left=$(gh issue view "$n" -R "$REPO" --json body --jq .body | grep -E '^\s*([-*+]|[0-9]+[.)])\s+\[ \]\s' | grep -vcE '\[ \]\s+~~[^~]' || true)
+            if [ "${left:-0}" -gt 0 ]; then echo "#$n: $left unchecked checklist items, keep open"; continue; fi
+            echo "#$n: closing ($st)"
+            [ "$DRY" = "true" ] && continue
+            gh issue edit "$n" -R "$REPO" --remove-label status:local --remove-label status:in-progress >/dev/null 2>&1 || true
+            gh issue close "$n" -R "$REPO" --reason completed --comment "Закрыто автоматически: $short в main"
+          done
